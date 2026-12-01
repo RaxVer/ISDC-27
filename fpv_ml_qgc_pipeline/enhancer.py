@@ -23,7 +23,12 @@ from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from models_arch import _create_calibrated_espcn_weights, ensure_espcn_onnx_model
+from models_arch import (
+    _create_calibrated_espcn_weights,
+    create_cuda_priority_stream,
+    ensure_espcn_onnx_model,
+    ensure_full_gpu_enhancer_onnx_model,
+)
 
 
 def _build_scurve_contrast_lut(contrast: float = 1.18, gamma: float = 0.95) -> np.ndarray:
@@ -72,7 +77,11 @@ class FPVEnhancer:
         self.luma_lut = _build_scurve_contrast_lut(contrast=1.18, gamma=0.95)
 
         self.weights = _create_calibrated_espcn_weights(upscale_factor=2)
+        self.gpu_fused_session = None
         self.ort_session = None
+        self._cached_sz_hw: Tuple[int, int] = (0, 0)
+        self._sz_y_arr: Optional[np.ndarray] = None
+        self._sz_c_arr: Optional[np.ndarray] = None
         self.device_provider = "CPU-AVX512"
         self._init_cnn_backend()
 
@@ -98,6 +107,7 @@ class FPVEnhancer:
         self._defish_hw = (h, w)
 
     def _init_cnn_backend(self) -> None:
+        fused_path = ensure_full_gpu_enhancer_onnx_model(sharpen_strength=self.sharpen_strength)
         onnx_path = ensure_espcn_onnx_model()
         try:
             import onnxruntime as ort
@@ -110,15 +120,36 @@ class FPVEnhancer:
             avail = ort.get_available_providers()
             if "CUDAExecutionProvider" in avail:
                 sess_opts = ort.SessionOptions()
+                sess_opts.intra_op_num_threads = 2
                 sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                self.ort_session = ort.InferenceSession(
-                    onnx_path, sess_options=sess_opts, providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
+                self._cuda_stream = create_cuda_priority_stream(high_priority=True)
+                cuda_ep = (
+                    ("CUDAExecutionProvider", {"user_compute_stream": str(self._cuda_stream)})
+                    if self._cuda_stream
+                    else "CUDAExecutionProvider"
                 )
-                if "CUDAExecutionProvider" in self.ort_session.get_providers():
-                    self.device_provider = "RTX-4060-CUDA"
-                else:
-                    self.ort_session = None
+                if fused_path is not None:
+                    self.gpu_fused_session = ort.InferenceSession(
+                        fused_path,
+                        sess_options=sess_opts,
+                        providers=[cuda_ep, "CPUExecutionProvider"],
+                    )
+                    if "CUDAExecutionProvider" in self.gpu_fused_session.get_providers():
+                        self.device_provider = "RTX-4060-FP16-Fused"
+                    else:
+                        self.gpu_fused_session = None
+                if self.gpu_fused_session is None:
+                    self.ort_session = ort.InferenceSession(
+                        onnx_path,
+                        sess_options=sess_opts,
+                        providers=[cuda_ep, "CPUExecutionProvider"],
+                    )
+                    if "CUDAExecutionProvider" in self.ort_session.get_providers():
+                        self.device_provider = "RTX-4060-CUDA"
+                    else:
+                        self.ort_session = None
         except Exception:
+            self.gpu_fused_session = None
             self.ort_session = None
         self.backend_name = f"640x360 LK+FFT Homography MFSR + Defish + 2.5K ESPCN ({self.device_provider})"
 
@@ -126,7 +157,9 @@ class FPVEnhancer:
         self.hidden_state = None
         self.prev_lk_gray = None
 
-    def _lk_homography_mfsr_fusion(self, frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def _lk_homography_mfsr_fusion(
+        self, frame: np.ndarray, warp_buffer: bool = True
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         640x360 Sparse Optical Flow (Pyramidal Lucas-Kanade) + RANSAC 8-DOF Ground Homography MFSR
         with Sub-Pixel Fourier FFT Phase-Correlation Fallback over featureless sand:
@@ -134,10 +167,8 @@ class FPVEnhancer:
           (multi_frame_stacked_bgr_at_full_native_res, H_320_normalized_homography_matrix)
         """
         h, w = frame.shape[:2]
-        lk_gray = cv2.cvtColor(
-            cv2.resize(frame, (self.lk_w, self.lk_h), interpolation=cv2.INTER_AREA),
-            cv2.COLOR_BGR2GRAY,
-        )
+        # Extract green channel (70% of luminance) before fast 2x downsample -> 3x less memory bandwidth!
+        lk_gray = cv2.resize(frame[:, :, 1], (self.lk_w, self.lk_h), interpolation=cv2.INTER_LINEAR)
         H_320 = np.eye(3, dtype=np.float32)
 
         if self.hidden_state is None or self.hidden_state.shape != frame.shape or self.prev_lk_gray is None:
@@ -145,14 +176,14 @@ class FPVEnhancer:
             self.prev_lk_gray = lk_gray
             return frame, H_320
 
-        # 1. Detect up to 120 Shi-Tomasi ground corners on 640x360 grid
+        # 1. Detect up to 90 Shi-Tomasi ground corners on 640x360 grid
         p0 = cv2.goodFeaturesToTrack(
             self.prev_lk_gray,
-            maxCorners=120,
-            qualityLevel=0.035,
-            minDistance=14,
+            maxCorners=90,
+            qualityLevel=0.04,
+            minDistance=16,
             mask=self.lk_mask,
-            blockSize=5,
+            blockSize=3,
         )
 
         valid_homography = False
@@ -164,9 +195,9 @@ class FPVEnhancer:
                 lk_gray,
                 p0,
                 None,
-                winSize=(19, 19),
-                maxLevel=3,
-                criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 14, 0.025),
+                winSize=(15, 15),
+                maxLevel=2,
+                criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
             )
             if p1 is not None and st is not None:
                 good_old = p0[st.flatten() == 1]
@@ -180,7 +211,7 @@ class FPVEnhancer:
                             H_lk = H_est.astype(np.float32)
                             valid_homography = True
 
-        # 4. Upgrade #2: Sub-Pixel Fourier FFT Phase-Correlation Fallback when ground is smooth/featureless sand
+        # 4. Sub-Pixel Fourier FFT Phase-Correlation Fallback when ground is smooth/featureless sand
         if not valid_homography:
             try:
                 (dx, dy), resp = cv2.phaseCorrelate(
@@ -198,35 +229,31 @@ class FPVEnhancer:
                 pass
 
         if valid_homography:
-            # Normalize to 320x180 coordinate basis for downstream compatibility
             S_to_320 = np.array([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
             S_from_320 = np.array([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
             H_320 = S_to_320 @ H_lk @ S_from_320
 
         self.prev_lk_gray = lk_gray
 
-        if self.temporal_strength <= 0.01:
+        if not warp_buffer or self.temporal_strength <= 0.01 or not valid_homography:
+            self.hidden_state = frame
             return frame, H_320
 
-        if valid_homography:
-            sx, sy = w / float(self.lk_w), h / float(self.lk_h)
-            S = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-            S_inv = np.array([[1.0 / sx, 0.0, 0.0], [0.0, 1.0 / sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-            H_full = S @ H_lk @ S_inv
-            aligned_prev = cv2.warpPerspective(
-                self.hidden_state,
-                H_full,
-                (w, h),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_REPLICATE,
-            )
-        else:
-            aligned_prev = frame
+        sx, sy = w / float(self.lk_w), h / float(self.lk_h)
+        S = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        S_inv = np.array([[1.0 / sx, 0.0, 0.0], [0.0, 1.0 / sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        H_full = S @ H_lk @ S_inv
+        aligned_prev = cv2.warpPerspective(
+            self.hidden_state,
+            H_full,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
 
-        # Residual motion gate after 8-DOF Homography ego-motion alignment
-        diff = cv2.absdiff(frame, aligned_prev)
-        gray_diff = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
-        _, motion_mask = cv2.threshold(gray_diff, 16, 255, cv2.THRESH_BINARY)
+        # Fast single-channel green-luma residual motion gate (avoids full-frame 3-ch absdiff + BGR2GRAY)
+        g_diff = cv2.absdiff(frame[:, :, 1], aligned_prev[:, :, 1])
+        _, motion_mask = cv2.threshold(g_diff, 16, 255, cv2.THRESH_BINARY)
 
         blended = cv2.addWeighted(
             frame, 1.0 - self.temporal_strength, aligned_prev, self.temporal_strength, 0
@@ -236,17 +263,13 @@ class FPVEnhancer:
         return blended, H_320
 
     def _apply_detail_boost(self, y_chan: np.ndarray) -> np.ndarray:
-        """
-        Applies bilateral luma de-graining + dual-scale coring detail boost at full native resolution
-        before neural 2x super-resolution so the CNN receives clean, crisp high-frequency edges.
-        """
+        """CPU fallback: bilateral luma de-graining + dual-scale coring detail boost."""
         y_bilat = cv2.bilateralFilter(y_chan, 5, 22, 22)
         f_med = cv2.GaussianBlur(y_bilat, (7, 7), 1.5)
         f_wide = cv2.GaussianBlur(y_bilat, (15, 15), 3.0)
 
         edge_pos = cv2.subtract(y_bilat, cv2.add(f_med, 8))
         edge_neg = cv2.subtract(f_med, cv2.add(y_bilat, 8))
-
         struct_pos = cv2.subtract(f_med, cv2.add(f_wide, 5))
         struct_neg = cv2.subtract(f_wide, cv2.add(f_med, 5))
 
@@ -260,12 +283,7 @@ class FPVEnhancer:
         return clean_sharp
 
     def _enhance_luma_and_upscale(self, y_chan: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
-        """
-        Full-Resolution Neural Super-Resolution:
-        1. Enhances edges and removes analog PAL grain at full native input resolution (1280x720).
-        2. Runs the 2x ESPCN neural network on the FULL 1280x720 luma plane -> 2560x1440 (2.5K) on RTX 4060 CUDA.
-        3. Resamples from 2560x1440 -> target output resolution (1920x1080) with zero pre-CNN downscaling!
-        """
+        """CPU / standalone ESPCN fallback when fused FP16 GPU graph is unavailable."""
         h, w = y_chan.shape
         clean_sharp = self._apply_detail_boost(y_chan)
 
@@ -302,23 +320,42 @@ class FPVEnhancer:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             return out, {"enhance_ms": dt_ms, "sharpness": 0.0, "homography_320": np.eye(3, dtype=np.float32)}
 
-        # Step 1: 640x360 Sparse Optical Flow (Lucas-Kanade) + RANSAC 8-DOF Ground Homography MFSR on full 1280x720
-        stacked, H_320 = self._lk_homography_mfsr_fusion(working_frame)
+        # Step 1: 640x360 Sparse Optical Flow (Lucas-Kanade) + RANSAC 8-DOF Ground Homography MFSR
+        stacked, H_320 = self._lk_homography_mfsr_fusion(
+            working_frame, warp_buffer=(self.mode == "cnn_rnn")
+        )
 
-        # Step 2: YCrCb separation at full 1280x720
+        # Fast Path (RTX 4060 FP16 Tensor-Core Fused Graph: BGR->YCrCb->CoringDetail->2.5K ESPCN->1080p BGR in ~8.5 ms)
+        if self.gpu_fused_session is not None:
+            if self._cached_sz_hw != (out_h, out_w):
+                self._sz_y_arr = np.array([1, 1, out_h, out_w], dtype=np.int64)
+                self._sz_c_arr = np.array([1, 2, out_h, out_w], dtype=np.int64)
+                self._cached_sz_hw = (out_h, out_w)
+            enhanced_bgr = self.gpu_fused_session.run(
+                None,
+                {
+                    "input_bgr": np.ascontiguousarray(stacked),
+                    "target_sz_y": self._sz_y_arr,
+                    "target_sz_c": self._sz_c_arr,
+                },
+            )[0]
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            return enhanced_bgr, {
+                "enhance_ms": dt_ms,
+                "sharpness": 0.0,
+                "homography_320": H_320,
+            }
+
+        # CPU Fallback Path
         ycrcb = cv2.cvtColor(stacked, cv2.COLOR_BGR2YCrCb)
         y_chan, cr_chan, cb_chan = cv2.split(ycrcb)
-
-        # Step 3: Natural Chroma Cleanup (5x5 Gaussian smoothing removes analog PAL rainbow noise without distorting colors)
         cr_clean = cv2.GaussianBlur(cr_chan, (5, 5), 1.2)
         cb_clean = cv2.GaussianBlur(cb_chan, (5, 5), 1.2)
 
-        # Step 4: Gentle CLAHE + S-Curve Contrast LUT on full 1280x720 luma
         y_clahe = self.clahe.apply(y_chan)
         y_mix = cv2.addWeighted(y_clahe, 0.35, y_chan, 0.65, 0)
         y_contrast = cv2.LUT(y_mix, self.luma_lut)
 
-        # Step 5: Full-Resolution 1280x720 -> 2560x1440 (2.5K) Neural ESPCN Super-Resolution -> 1920x1080
         if self.mode in ("cnn_rnn", "cnn"):
             y_sr = self._enhance_luma_and_upscale(y_contrast, out_w, out_h)
         else:

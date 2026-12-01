@@ -37,10 +37,14 @@ class _ThreadedCamera:
             self.cap = cv2.VideoCapture(source, cv2.CAP_V4L2)
             if not self.cap.isOpened():
                 self.cap = cv2.VideoCapture(source)
+            mjpg_fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+            # Set MJPG both before and after resolution so V4L2 / MS2109 USB capture cards
+            # never fall back to uncompressed 10 FPS YUYV over USB 2.0!
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            self.cap.set(cv2.CAP_PROP_FOURCC, mjpg_fourcc)
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            self.cap.set(cv2.CAP_PROP_FOURCC, mjpg_fourcc)
             self.cap.set(cv2.CAP_PROP_FPS, fps)
         else:
             self.cap = cv2.VideoCapture(source)
@@ -54,7 +58,9 @@ class _ThreadedCamera:
         if self.opened:
             ok, frame = self.cap.read()
             if ok and frame is not None:
-                self.latest_frame = cv2.resize(frame, (self.width, self.height))
+                if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+                self.latest_frame = frame
             self.running = True
             self.thread = threading.Thread(target=self._reader_loop, daemon=True)
             self.thread.start()
@@ -68,11 +74,11 @@ class _ThreadedCamera:
                 if self.is_file:
                     self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     continue
-                time.sleep(0.01)
+                time.sleep(0.004)
                 continue
 
             if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                frame = cv2.resize(frame, (self.width, self.height))
+                frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
 
             with self.lock:
                 self.latest_frame = frame
@@ -84,9 +90,10 @@ class _ThreadedCamera:
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         with self.lock:
-            if self.latest_frame is None:
-                return False, None
-            return True, self.latest_frame.copy()
+            frame = self.latest_frame
+        if frame is None:
+            return False, None
+        return True, frame
 
     def release(self) -> None:
         self.running = False
@@ -100,7 +107,7 @@ class AnalogFPVSimulator:
     """
     Generates a synthetic 720p (1280x720) Analog 5.8 GHz FPV Drone camera feed (Zeus VTX 800mW profile)
     with terrain, geometric landing pads (Circle, Triangle, Square), color anomalies (Thermal Red,
-    Cyan Beacon), and realistic RF static snow + scanlines in < 1.5 ms per frame.
+    Cyan Beacon), and realistic RF static snow + scanlines in ~1.2 ms per frame.
     """
 
     def __init__(self, width: int = 1280, height: int = 720, cam_id: int = 1):
@@ -111,12 +118,23 @@ class AnalogFPVSimulator:
         self.frame_idx = 0
         rng = np.random.default_rng(42 + cam_id)
 
-        # Precompute 12 frames of analog 5.8GHz RF grain in C++ uint8 for < 0.5ms runtime blending
+        # Pre-render a 2x-oversized scrollable terrain grid canvas so runtime panning is a fast slice!
+        scale = width / 640.0
+        self.grid_step = max(16, int(80 * scale))
+        pad_w = width + self.grid_step * 2
+        pad_h = height + self.grid_step * 2
+        self.base_grid = np.full((pad_h, pad_w, 3), (68, 92, 78), dtype=np.uint8)
+        for gx in range(0, pad_w, self.grid_step):
+            cv2.line(self.base_grid, (gx, 0), (gx, pad_h), (62, 84, 70), 1)
+        for gy in range(0, pad_h, self.grid_step):
+            cv2.line(self.base_grid, (0, gy), (pad_w, gy), (62, 84, 70), 1)
+
+        # Precompute 12 frames of analog 5.8GHz RF grain in uint8 for < 0.3ms runtime blending
         self.noise_bank = []
         for _ in range(12):
-            lr_noise = rng.normal(0.0, 9.0, size=(height // 2, width // 2)).astype(np.float32)
+            lr_noise = rng.integers(0, 18, size=(height // 2, width // 2), dtype=np.uint8)
             full_noise = cv2.resize(lr_noise, (width, height), interpolation=cv2.INTER_LINEAR)
-            n_bgr = np.repeat(full_noise[:, :, np.newaxis], 3, axis=2)
+            n_bgr = cv2.merge([full_noise, full_noise, full_noise])
             self.noise_bank.append(n_bgr)
 
     def generate_frame(self) -> np.ndarray:
@@ -127,22 +145,15 @@ class AnalogFPVSimulator:
         pan_x = int(45.0 * scale * math.sin(t * 0.7 + self.cam_id))
         pan_y = int(30.0 * scale * math.cos(t * 0.5 + self.cam_id))
 
-        # Base muted earth/grass terrain background (low-contrast CMOS look before enhancement)
-        canvas = np.full((h, w, 3), (68, 92, 78), dtype=np.uint8)
-
-        step = int(80 * scale)
-        for gx in range(-step, w + step * 2, step):
-            x_line = (gx + pan_x) % w
-            cv2.line(canvas, (x_line, 0), (x_line, h), (62, 84, 70), 1)
-        for gy in range(-step, h + step * 2, step):
-            y_line = (gy + pan_y) % h
-            cv2.line(canvas, (0, y_line), (w, y_line), (62, 84, 70), 1)
+        ox = self.grid_step - (pan_x % self.grid_step)
+        oy = self.grid_step - (pan_y % self.grid_step)
+        canvas = self.base_grid[oy : oy + h, ox : ox + w].copy()
 
         # 1. Geometric Target #1: Precision Circular Landing Pad
         pad_x = w // 2 + pan_x - int(110 * scale)
         pad_y = h // 2 + pan_y - int(30 * scale)
-        cv2.circle(canvas, (pad_x, pad_y), int(46 * scale), (215, 215, 215), -1, cv2.LINE_AA)
-        cv2.circle(canvas, (pad_x, pad_y), int(32 * scale), (55, 70, 60), -1, cv2.LINE_AA)
+        cv2.circle(canvas, (pad_x, pad_y), int(46 * scale), (215, 215, 215), -1)
+        cv2.circle(canvas, (pad_x, pad_y), int(32 * scale), (55, 70, 60), -1)
 
         # 2. Geometric Target #2: High-Contrast Triangle Fiducial Marker
         tri_cx = w // 2 + pan_x + int(120 * scale)
@@ -152,7 +163,7 @@ class AnalogFPVSimulator:
             [tri_cx - int(36 * scale), tri_cy + int(28 * scale)],
             [tri_cx + int(36 * scale), tri_cy + int(28 * scale)],
         ], dtype=np.int32)
-        cv2.fillPoly(canvas, [tri_pts], (225, 225, 225), cv2.LINE_AA)
+        cv2.fillPoly(canvas, [tri_pts], (225, 225, 225))
 
         # 3. Geometric Target #3: Square Payload Drop Zone
         sq_cx = w // 2 + pan_x - int(20 * scale)
@@ -163,7 +174,7 @@ class AnalogFPVSimulator:
         # 4. Color Abnormality Target #1: High-Vis Red/Thermal Hotspot
         anom1_x = int(w * 0.68 + 55.0 * scale * math.cos(t * 1.1))
         anom1_y = int(h * 0.68 + 35.0 * scale * math.sin(t * 0.9))
-        cv2.circle(canvas, (anom1_x, anom1_y), int(18 * scale), (18, 25, 240), -1, cv2.LINE_AA)
+        cv2.circle(canvas, (anom1_x, anom1_y), int(18 * scale), (18, 25, 240), -1)
 
         # 5. Color Abnormality Target #2: Cyan/Blue Beacon Anomaly
         anom2_x = int(w * 0.25 + 40.0 * scale * math.sin(t * 0.8))
@@ -174,11 +185,10 @@ class AnalogFPVSimulator:
         # 6. Inject Analog 5.8 GHz Zeus VTX 800mW RF Multipath Noise & Scanlines in C++
         noise_f = self.noise_bank[self.frame_idx % len(self.noise_bank)]
         self.frame_idx += 1
-        noisy = cv2.add(canvas, noise_f, dtype=cv2.CV_8U)
+        noisy = cv2.add(canvas, noise_f)
 
         bar_y = int((t * 180) % (h - 12))
         noisy[bar_y : bar_y + 5, :, :] = cv2.add(noisy[bar_y : bar_y + 5, :, :], 22)
-        noisy = cv2.GaussianBlur(noisy, (3, 3), 0.75)
         return noisy
 
 

@@ -18,7 +18,9 @@ Backends:
 
 import shutil
 import subprocess
+import threading
 from typing import List, Optional
+import cv2
 import numpy as np
 
 
@@ -47,7 +49,13 @@ class QGCStreamer:
 
         self.proc: Optional[subprocess.Popen] = None
         self.backend_used = "NONE"
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._pending_frame: Optional[np.ndarray] = None
+        self._running = True
         self._start_encoder()
+        self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
+        self._writer_thread.start()
 
     def _has_gst_x264(self) -> bool:
         if not shutil.which("gst-launch-1.0") or not shutil.which("gst-inspect-1.0"):
@@ -120,12 +128,10 @@ class QGCStreamer:
                 "Neither `imageio-ffmpeg` nor system `ffmpeg`/`x264enc` was found."
             )
 
-        # Build zero-latency H.264 encoder pipeline compatible with QGroundControl's GStreamer receiver
-        # Configured for < 5ms encoding latency (0 lookahead frames, sliced threads, immediate packet flush)
         cmd = [
             ffmpeg_bin,
             "-loglevel",
-            "error",
+            "quiet",
             "-fflags",
             "nobuffer+flush_packets",
             "-flags",
@@ -190,35 +196,55 @@ class QGCStreamer:
                     f"rtp://{thost}:{tport}?pkt_size=1400",
                 ])
 
+        # Use DEVNULL on stderr to prevent OS 64KB pipe buffer deadlock over long flights
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             bufsize=0,
         )
         fmt_label = "RTP H.264 (pt=96, Zero-Buffer)" if self.stream_format == "rtp" else "MPEG-TS H.264"
         self.backend_used = f"FFmpeg-libx264 ({fmt_label} -> UDP {','.join(all_targets)})"
 
+    def _writer_loop(self) -> None:
+        while self._running:
+            self._event.wait(timeout=0.05)
+            self._event.clear()
+            if not self._running:
+                break
+            frame = None
+            with self._lock:
+                if self._pending_frame is not None:
+                    frame = self._pending_frame
+                    self._pending_frame = None
+            if frame is None or self.proc is None or self.proc.stdin is None:
+                continue
+            if self.proc.poll() is not None:
+                continue
+            if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+            try:
+                contig = np.ascontiguousarray(frame)
+                self.proc.stdin.write(memoryview(contig))
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
     def write(self, frame: np.ndarray) -> bool:
-        """Writes a BGR frame to the H.264 UDP stream with immediate flush (zero pipe delay)."""
-        if self.proc is None or self.proc.stdin is None:
+        """Enqueues latest BGR frame for non-blocking zero-copy H.264 UDP streaming."""
+        if self.proc is None or self.proc.poll() is not None:
             return False
-        if self.proc.poll() is not None:
-            return False
-
-        if frame.shape[1] != self.width or frame.shape[0] != self.height:
-            import cv2
-            frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
-
-        try:
-            self.proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-            self.proc.stdin.flush()
-            return True
-        except (BrokenPipeError, OSError):
-            return False
+        with self._lock:
+            self._pending_frame = frame
+        self._event.set()
+        return True
 
     def close(self) -> None:
+        self._running = False
+        self._event.set()
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            self._writer_thread.join(timeout=1.0)
         if self.proc is not None:
             try:
                 if self.proc.stdin:

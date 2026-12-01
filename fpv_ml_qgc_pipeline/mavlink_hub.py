@@ -87,6 +87,7 @@ def main() -> int:
 
     master = mavutil.mavlink_connection(args.master, baud=args.baud, autoreconnect=True)
     udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind(("0.0.0.0", 0))
     udp_sock.setblocking(False)
 
     targets: Dict[str, Tuple[str, int]] = {
@@ -96,12 +97,27 @@ def main() -> int:
         "camera": parse_host_port(args.camera_ip),
     }
 
+    def _safe_sendto(payload: bytes, addr: Tuple[str, int]) -> None:
+        try:
+            udp_sock.sendto(payload, addr)
+        except OSError:
+            pass
+
     pkt_count = 0
     t_last = time.perf_counter()
 
     try:
         while True:
-            msg = master.recv_match(blocking=True, timeout=0.05)
+            # Bidirectional Uplink: Forward commands from Local Hub QGC back to Pixhawk
+            while True:
+                try:
+                    up_bytes, sender = udp_sock.recvfrom(2048)
+                    if up_bytes and sender[0] in ("127.0.0.1", targets["local"][0]):
+                        master.write(up_bytes)
+                except (BlockingIOError, OSError):
+                    break
+
+            msg = master.recv_match(blocking=True, timeout=0.02)
             if msg is None:
                 continue
 
@@ -113,16 +129,16 @@ def main() -> int:
             pkt_count += 1
 
             # 1. Always forward full stream to local Hub QGC and Camera HUD
-            udp_sock.sendto(raw_bytes, targets["local"])
-            udp_sock.sendto(raw_bytes, targets["camera"])
+            _safe_sendto(raw_bytes, targets["local"])
+            _safe_sendto(raw_bytes, targets["camera"])
 
             # 2. Forward to Flight Data Laptop
             if not args.filter_roles or mtype in FLIGHT_MESSAGES:
-                udp_sock.sendto(raw_bytes, targets["flight"])
+                _safe_sendto(raw_bytes, targets["flight"])
 
             # 3. Forward to Payload Data Laptop
             if not args.filter_roles or mtype in PAYLOAD_MESSAGES:
-                udp_sock.sendto(raw_bytes, targets["payload"])
+                _safe_sendto(raw_bytes, targets["payload"])
 
             now = time.perf_counter()
             if now - t_last >= 5.0:

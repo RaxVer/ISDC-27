@@ -26,6 +26,9 @@ from typing import List, Optional
 import cv2
 import numpy as np
 
+# Use a cache-hot 4-thread OpenCV pool in the 60 FPS main process (avoids 16-thread barrier overhead)
+cv2.setNumThreads(4)
+
 from capture import FPVVideoSource
 from detector import FPVDetector
 from enhancer import FPVEnhancer
@@ -190,9 +193,12 @@ def main() -> int:
     signal.signal(signal.SIGINT, _sig_handler)
     signal.signal(signal.SIGTERM, _sig_handler)
 
+    from collections import deque
+
     frame_count = 0
-    fps_ema = float(args.fps)
-    e2e_delay_ema = 8.0
+    fps_ema = 0.0
+    frame_times = deque(maxlen=30)
+    e2e_delay_ema = 14.0
     split_view = args.split_view
     frame_interval = 1.0 / max(1, args.fps)
     sample_saved = False
@@ -207,15 +213,15 @@ def main() -> int:
             t_loop = time.perf_counter()
             ok, raw_frame = video_source.read()
             if not ok or raw_frame is None:
-                time.sleep(0.005)
+                time.sleep(0.002)
                 continue
 
             t_proc_start = time.perf_counter()
 
-            # Stage 1: Fisheye Defish + LK-Homography MFSR + Ground-Mute / Object-Pop Super-Resolution
+            # Stage 1: Fisheye Defish + 640x360 LK+FFT Homography MFSR + 100% GPU-Fused 2.5K ESPCN -> 1080p
             enhanced_frame, enh_metrics = enhancer.enhance(raw_frame)
 
-            # Stage 2: 960x540 Homography-Stabilized Ground Anomaly Grid + YOLO11m@960 (RTX 4060 CUDA)
+            # Stage 2: 60 FPS Homography Box Pinning + Async 1280x720 4-Ch Grid + YOLO11m@1280 FP16 TensorCore
             perf_stats = {
                 "fps": fps_ema,
                 "enhance_ms": enh_metrics["enhance_ms"],
@@ -223,22 +229,24 @@ def main() -> int:
                 "enhancer_mode": enhancer.mode,
                 "homography_320": enh_metrics.get("homography_320"),
             }
+            # Copy raw_frame only when split_view is enabled since detect_and_annotate draws onto enhanced_frame
+            raw_for_split = raw_frame.copy() if split_view else None
             annotated_frame, detections, det_metrics = detector.detect_and_annotate(
                 enhanced_frame, draw_hud=True, perf_stats=perf_stats
             )
 
             output_frame = (
-                make_split_comparison(raw_frame, annotated_frame)
-                if split_view
+                make_split_comparison(raw_for_split, annotated_frame)
+                if split_view and raw_for_split is not None
                 else annotated_frame
             )
 
-            # Stage 3: Optional QGroundControl H.264 RTP Stream
+            # Stage 3: Optional Non-Blocking QGroundControl H.264 RTP Stream
             if streamer is not None:
                 streamer.write(output_frame)
 
             proc_delay_ms = (time.perf_counter() - t_proc_start) * 1000.0
-            e2e_delay_ema = 0.85 * e2e_delay_ema + 0.15 * proc_delay_ms
+            e2e_delay_ema = proc_delay_ms if frame_count == 0 else (0.85 * e2e_delay_ema + 0.15 * proc_delay_ms)
             frame_count += 1
 
             if args.save_sample and not sample_saved and frame_count >= 5:
@@ -270,14 +278,15 @@ def main() -> int:
                 elif key == ord("b"):
                     video_source.dual_mode = "sbs"
 
-            # Maintain smooth real-time cadence for RTP stream
+            # Maintain smooth real-time cadence up to args.fps without Linux sleep overshoot
             sleep_rem = frame_interval - (time.perf_counter() - t_loop)
-            if sleep_rem > 0.001:
-                time.sleep(sleep_rem)
+            if sleep_rem > 0.0015:
+                time.sleep(sleep_rem - 0.0005)
 
-            dt_loop = time.perf_counter() - t_loop
-            inst_fps = 1.0 / max(dt_loop, 1e-4)
-            fps_ema = 0.85 * fps_ema + 0.15 * inst_fps
+            now_end = time.perf_counter()
+            frame_times.append(now_end)
+            if len(frame_times) >= 2:
+                fps_ema = (len(frame_times) - 1) / max(1e-5, frame_times[-1] - frame_times[0])
 
             if frame_count % 60 == 0:
                 print(
