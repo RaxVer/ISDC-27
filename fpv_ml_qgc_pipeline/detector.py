@@ -16,9 +16,11 @@ Implements:
    running on NVIDIA RTX 4060 CUDAExecutionProvider.
 """
 
+import queue
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import cv2
@@ -228,6 +230,8 @@ class FPVDetector:
         detect_every_n: int = 2,
         hold_frames: int = 8,
         accum_decay: float = 0.58,
+        enable_proof_logger: bool = True,
+        log_dir: Optional[str] = None,
     ):
         self.enable_yolo = enable_yolo
         self.enable_shapes = enable_shapes
@@ -246,16 +250,18 @@ class FPVDetector:
         self.det_w, self.det_h = 1280, 720
         self.arena_mask_small = _build_ground_arena_mask(self.det_w, self.det_h)
 
-        # Homography-Stabilized Temporal Anomaly Evidence Accumulation Maps on 1280x720
+        # Homography-Stabilized 4-Channel Temporal Anomaly Evidence Accumulation Maps on 1280x720
+        # Channels: Positive Luma (bright), Negative Luma (dark), Chromaticity (color), Scharr Edge Structure (camouflaged)
         self.accum_pos: Optional[np.ndarray] = None
         self.accum_neg: Optional[np.ndarray] = None
         self.accum_col: Optional[np.ndarray] = None
+        self.accum_grad: Optional[np.ndarray] = None
         self._H_accum_960 = np.eye(3, dtype=np.float32)
 
         self.yolo_session = None
         self.yolo_input_name = None
         self.yolo_model_hw = (1280, 1280)
-        self.yolo_status = "1280x720 Ground-Grid + Temporal Homography Map"
+        self.yolo_status = "1280x720 4-Ch Homography-Grid"
 
         self._yolo_lock = threading.Lock()
         self._yolo_pending_frame: Optional[np.ndarray] = None
@@ -263,13 +269,43 @@ class FPVDetector:
         self._yolo_running = True
         self._yolo_thread: Optional[threading.Thread] = None
 
+        # Async Anomaly Proof Logger (0.0 ms main-thread latency)
+        self.enable_proof_logger = enable_proof_logger
+        self.log_dir = Path(log_dir) if log_dir else (Path(__file__).resolve().parent / "detections_log")
+        self._logged_track_ts: Dict[int, float] = {}
+        self._log_queue: queue.Queue = queue.Queue(maxsize=24)
+        self._logger_running = enable_proof_logger
+        self._logger_thread: Optional[threading.Thread] = None
+        if self.enable_proof_logger:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self._logger_thread = threading.Thread(target=self._proof_logger_loop, daemon=True)
+            self._logger_thread.start()
+
         if self.enable_yolo:
             self._init_yolo_onnx()
 
     def close(self) -> None:
         self._yolo_running = False
+        self._logger_running = False
         if self._yolo_thread is not None and self._yolo_thread.is_alive():
             self._yolo_thread.join(timeout=1.5)
+        if self._logger_thread is not None and self._logger_thread.is_alive():
+            self._logger_thread.join(timeout=1.5)
+
+    def _proof_logger_loop(self) -> None:
+        """Background I/O worker that writes high-res anomaly crops and full frames to detections_log/."""
+        while self._logger_running or not self._log_queue.empty():
+            try:
+                item = self._log_queue.get(timeout=0.15)
+            except queue.Empty:
+                continue
+            try:
+                ts_str, track_id, conf, crop_img, full_img = item
+                base = self.log_dir / f"{ts_str}_anomaly_{track_id:02d}_c{int(conf * 100):02d}"
+                cv2.imwrite(f"{base}_crop.jpg", crop_img, [cv2.IMWRITE_JPEG_QUALITY, 94])
+                cv2.imwrite(f"{base}_full.jpg", full_img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            except Exception:
+                pass
 
     def _init_yolo_onnx(self) -> None:
         """
@@ -365,7 +401,7 @@ class FPVDetector:
                 active_prov = self.yolo_session.get_providers()[0].replace("ExecutionProvider", "")
                 prec_tag = "FP16-TensorCore" if "fp16" in active_path.stem.lower() else "FP32"
                 self.yolo_status = (
-                    f"1280x720 Homography-Grid + YOLO11M@{self.yolo_model_hw[0]} ({active_prov} {prec_tag})"
+                    f"1280x720 4-Ch Homography-Grid + YOLO11M@{self.yolo_model_hw[0]} ({active_prov} {prec_tag})"
                 )
                 self._yolo_thread = threading.Thread(target=self._yolo_worker_loop, daemon=True)
                 self._yolo_thread.start()
@@ -508,29 +544,44 @@ class FPVDetector:
         chroma_mag = np.sqrt((A_smooth - med_A) ** 2 + (B_smooth - med_B) ** 2)
         z_color = np.where(chroma_mag >= 14.5, z_color, 0.0)
 
-        # 5. Upgrade #2: Homography-Stabilized Temporal Anomaly Evidence Accumulation on 1280x720
+        # 4b. 4th Channel: Scharr Structural Edge-Coherence Z-Score (catches sand-colored / camouflaged objects)
+        gx = cv2.Scharr(L, cv2.CV_32F, 1, 0)
+        gy = cv2.Scharr(L, cv2.CV_32F, 0, 1)
+        grad_mag = cv2.magnitude(gx, gy)
+        grad_energy = cv2.GaussianBlur(grad_mag, (17, 17), 4.5)
+        med_G = float(np.median(grad_energy[arena_bool]))
+        mad_G = float(np.median(np.abs(grad_energy[arena_bool] - med_G)) * 1.4826 + 8.0)
+        z_grad = np.maximum(0.0, (grad_energy - med_G) / mad_G)
+        z_grad = np.where(grad_energy >= med_G + 28.0, z_grad, 0.0)
+
+        # 5. Homography-Stabilized 4-Channel Temporal Anomaly Evidence Accumulation on 1280x720
         if (
             not single_frame_mode
             and self.accum_decay > 0.01
             and self.accum_pos is not None
+            and self.accum_grad is not None
             and self.accum_pos.shape == (det_h, det_w)
         ):
             w_pos = cv2.warpPerspective(self.accum_pos, H_960, (det_w, det_h), flags=cv2.INTER_LINEAR)
             w_neg = cv2.warpPerspective(self.accum_neg, H_960, (det_w, det_h), flags=cv2.INTER_LINEAR)
             w_col = cv2.warpPerspective(self.accum_col, H_960, (det_w, det_h), flags=cv2.INTER_LINEAR)
+            w_grd = cv2.warpPerspective(self.accum_grad, H_960, (det_w, det_h), flags=cv2.INTER_LINEAR)
             alpha_cur = 1.0 - self.accum_decay
             self.accum_pos = self.accum_decay * w_pos + alpha_cur * z_pos
             self.accum_neg = self.accum_decay * w_neg + alpha_cur * z_neg
             self.accum_col = self.accum_decay * w_col + alpha_cur * z_color
+            self.accum_grad = self.accum_decay * w_grd + alpha_cur * z_grad
             # Take max of accumulated world-stabilized score and instant strong score
             eff_pos = np.maximum(self.accum_pos * 1.15, z_pos * 0.92)
             eff_neg = np.maximum(self.accum_neg * 1.15, z_neg * 0.92)
             eff_col = np.maximum(self.accum_col * 1.15, z_color * 0.92)
+            eff_grad = np.maximum(self.accum_grad * 1.15, z_grad * 0.92)
         else:
             self.accum_pos = z_pos.copy()
             self.accum_neg = z_neg.copy()
             self.accum_col = z_color.copy()
-            eff_pos, eff_neg, eff_col = z_pos, z_neg, z_color
+            self.accum_grad = z_grad.copy()
+            eff_pos, eff_neg, eff_col, eff_grad = z_pos, z_neg, z_color, z_grad
 
         k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 13))
         thresh = self.anomaly_z_thresh
@@ -538,15 +589,19 @@ class FPVDetector:
         mask_pos = cv2.morphologyEx(((eff_pos >= thresh + 0.5) & arena_bool).astype(np.uint8) * 255, cv2.MORPH_CLOSE, k_close)
         mask_neg = cv2.morphologyEx(((eff_neg >= thresh) & arena_bool).astype(np.uint8) * 255, cv2.MORPH_CLOSE, k_close)
         mask_col = cv2.morphologyEx(((eff_col >= thresh + 0.4) & arena_bool).astype(np.uint8) * 255, cv2.MORPH_CLOSE, k_close)
+        mask_grad = cv2.morphologyEx(((eff_grad >= thresh + 0.8) & arena_bool).astype(np.uint8) * 255, cv2.MORPH_CLOSE, k_close)
 
-        fused_z = np.maximum(np.maximum(eff_pos, eff_neg), eff_col * 0.90)
+        fused_z = np.maximum(
+            np.maximum(eff_pos, eff_neg),
+            np.maximum(eff_col * 0.90, eff_grad * 0.85),
+        )
         proposals: List[Tuple[Tuple[int, int, int, int], float]] = []
 
         # On 1280x720 (16x area of 320x180), min_area=140 catches tiny tools/screws (~8.75px on 320x180)
         min_area = 140.0
         max_area = (det_w * det_h) * 0.15
 
-        for ch_idx, mask_channel in enumerate((mask_pos, mask_neg, mask_col)):
+        for ch_idx, mask_channel in enumerate((mask_pos, mask_neg, mask_col, mask_grad)):
             contours, _ = cv2.findContours(mask_channel, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for cnt in contours:
                 area = cv2.contourArea(cnt)
@@ -583,6 +638,11 @@ class FPVDetector:
                     continue
                 elif ch_idx == 2 and box_dC < 26.0:
                     continue
+                elif ch_idx == 3:
+                    roi_G = grad_energy[ry1:ry2, rx1:rx2]
+                    box_dG = float(np.mean(roi_G[box_region])) - float(np.mean(roi_G[ring_region]))
+                    if box_dG < 22.0:
+                        continue
 
                 peak_z = float(np.max(fused_z[sy : sy + sbh, sx : sx + sbw]))
                 if peak_z < 3.9:
@@ -658,9 +718,10 @@ class FPVDetector:
                 else:
                     with self._yolo_lock:
                         if self._yolo_pending_frame is None:
-                            self._yolo_pending_frame = cv2.resize(frame, (960, 540), interpolation=cv2.INTER_LINEAR)
+                            # Feed full native 1280x720 pixels (1.78x more pixels than 960x540) to YOLO11m@1280
+                            self._yolo_pending_frame = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
                         for (bx1, by1, bx2, by2), sc in self._latest_yolo_boxes:
-                            sx, sy = w / 960.0, h / 540.0
+                            sx, sy = w / 1280.0, h / 720.0
                             raw_proposals.append(
                                 ((int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)), sc)
                             )
@@ -671,6 +732,28 @@ class FPVDetector:
             detections = self.tracker.update(merged, w, h)
         else:
             detections = self.tracker.get_retained(w, h)
+
+        # Capture clean crops BEFORE drawing boxes if async proof logger needs to save a newly confirmed target
+        clean_crops_to_log: List[Tuple[int, float, np.ndarray]] = []
+        if self.enable_proof_logger and not single_frame_mode and detections:
+            now_ts = time.time()
+            for det in detections:
+                if det.confidence < 0.72:
+                    continue
+                try:
+                    tid = int(det.label.split("#")[-1])
+                except ValueError:
+                    continue
+                last_ts = self._logged_track_ts.get(tid, 0.0)
+                if (now_ts - last_ts) >= 30.0:
+                    self._logged_track_ts[tid] = now_ts
+                    x1, y1, x2, y2 = det.bbox
+                    pad_x = max(16, (x2 - x1) // 4)
+                    pad_y = max(16, (y2 - y1) // 4)
+                    cx1, cy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+                    cx2, cy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+                    if cx2 > cx1 and cy2 > cy1:
+                        clean_crops_to_log.append((tid, det.confidence, frame[cy1:cy2, cx1:cx2].copy()))
 
         detect_ms = (time.perf_counter() - t0) * 1000.0
         annotated = frame
@@ -708,6 +791,15 @@ class FPVDetector:
 
         if draw_hud:
             self._render_tactical_hud(annotated, detections, detect_ms, perf_stats or {})
+
+        if clean_crops_to_log:
+            ts_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            full_copy = annotated.copy()
+            for tid, conf, crop_img in clean_crops_to_log:
+                try:
+                    self._log_queue.put_nowait((ts_str, tid, conf, crop_img, full_copy))
+                except queue.Full:
+                    break
 
         return annotated, detections, {"detect_ms": detect_ms, "count": len(detections)}
 

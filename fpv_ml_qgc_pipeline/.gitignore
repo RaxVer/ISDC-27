@@ -18,3 +18,4 @@ models/yolo11m_fp16.onnx
 *.pt
 *.mp4
 *.avi
+detections_log/
