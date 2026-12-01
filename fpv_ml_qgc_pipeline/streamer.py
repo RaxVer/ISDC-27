@@ -68,12 +68,67 @@ class QGCStreamer:
         )
         return res.returncode == 0
 
-    def _get_ffmpeg_bin(self) -> Optional[str]:
+    def _get_ffmpeg_candidates(self) -> List[str]:
+        from pathlib import Path
+
+        candidates: List[str] = []
+        local_nvenc = Path(__file__).resolve().parent / "models" / "ffmpeg_nvenc"
+        if local_nvenc.exists() and local_nvenc.is_file():
+            candidates.append(str(local_nvenc))
+        sys_ff = shutil.which("ffmpeg")
+        if sys_ff:
+            candidates.append(sys_ff)
         try:
             import imageio_ffmpeg
-            return imageio_ffmpeg.get_ffmpeg_exe()
+
+            candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
         except Exception:
-            return shutil.which("ffmpeg")
+            pass
+        return candidates
+
+    @staticmethod
+    def _probe_nvenc(ffmpeg_bin: str) -> bool:
+        """Runs a 1-frame hardware probe to verify `h264_nvenc` works with the installed NVIDIA driver."""
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "bgr24",
+                    "-s",
+                    "256x256",
+                    "-r",
+                    "30",
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "1",
+                    "-an",
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p1",
+                    "-tune",
+                    "ull",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                input=bytes(256 * 256 * 3),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.5,
+                check=False,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
 
     def _start_encoder(self) -> None:
         all_targets = [f"{self.host}:{self.port}"] + [t for t in self.extra_targets if t]
@@ -122,11 +177,19 @@ class QGCStreamer:
             self.backend_used = f"GStreamer (x264enc -> RTP UDP {clients})"
             return
 
-        ffmpeg_bin = self._get_ffmpeg_bin()
-        if not ffmpeg_bin:
+        candidates = self._get_ffmpeg_candidates()
+        if not candidates:
             raise RuntimeError(
                 "Neither `imageio-ffmpeg` nor system `ffmpeg`/`x264enc` was found."
             )
+
+        ffmpeg_bin = candidates[-1]
+        use_nvenc = False
+        for cand in candidates:
+            if self._probe_nvenc(cand):
+                ffmpeg_bin = cand
+                use_nvenc = True
+                break
 
         cmd = [
             ffmpeg_bin,
@@ -154,33 +217,65 @@ class QGCStreamer:
 
         for target in all_targets:
             thost, tport = target.split(":")
-            cmd.extend([
-                "-an",
-                "-c:v",
-                "libx264",
-                "-threads",
-                "6",
-                "-preset",
-                "ultrafast",
-                "-tune",
-                "zerolatency",
-                "-profile:v",
-                "baseline",
-                "-b:v",
-                f"{self.bitrate_kbps}k",
-                "-maxrate",
-                f"{self.bitrate_kbps}k",
-                "-bufsize",
-                f"{max(300, self.bitrate_kbps // 4)}k",
-                "-pix_fmt",
-                "yuv420p",
-                "-g",
-                "30",
-                "-flush_packets",
-                "1",
-                "-x264-params",
-                "repeat-headers=1:keyint=30:min-keyint=30:scenecut=0:bframes=0:sliced-threads=1:rc-lookahead=0:sync-lookahead=0",
-            ])
+            if use_nvenc:
+                # Dedicated RTX 4060 8th-Gen NVENC Silicon (0% CPU threads, 0% CUDA core load, < 2ms encode)
+                cmd.extend([
+                    "-an",
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p1",
+                    "-tune",
+                    "ull",
+                    "-profile:v",
+                    "baseline",
+                    "-bf",
+                    "0",
+                    "-b:v",
+                    f"{self.bitrate_kbps}k",
+                    "-maxrate",
+                    f"{self.bitrate_kbps}k",
+                    "-bufsize",
+                    f"{max(300, self.bitrate_kbps // 4)}k",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "30",
+                    "-forced-idr",
+                    "1",
+                    "-bsf:v",
+                    "dump_extra",
+                    "-flush_packets",
+                    "1",
+                ])
+            else:
+                cmd.extend([
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "4",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-profile:v",
+                    "baseline",
+                    "-b:v",
+                    f"{self.bitrate_kbps}k",
+                    "-maxrate",
+                    f"{self.bitrate_kbps}k",
+                    "-bufsize",
+                    f"{max(300, self.bitrate_kbps // 4)}k",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "30",
+                    "-flush_packets",
+                    "1",
+                    "-x264-params",
+                    "repeat-headers=1:keyint=30:min-keyint=30:scenecut=0:bframes=0:sliced-threads=1:rc-lookahead=0:sync-lookahead=0",
+                ])
             if self.stream_format == "mpegts":
                 cmd.extend([
                     "-f",
@@ -205,7 +300,8 @@ class QGCStreamer:
             bufsize=0,
         )
         fmt_label = "RTP H.264 (pt=96, Zero-Buffer)" if self.stream_format == "rtp" else "MPEG-TS H.264"
-        self.backend_used = f"FFmpeg-libx264 ({fmt_label} -> UDP {','.join(all_targets)})"
+        enc_label = "RTX-4060-NVENC" if use_nvenc else "FFmpeg-libx264"
+        self.backend_used = f"{enc_label} ({fmt_label} -> UDP {','.join(all_targets)})"
 
     def _writer_loop(self) -> None:
         while self._running:

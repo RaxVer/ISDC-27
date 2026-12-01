@@ -16,6 +16,7 @@ models/yolo11s.onnx
 models/yolo11m.onnx
 models/yolo11m_fp16.onnx
 models/fpv_full_gpu_enhancer_fp16.onnx
+models/ffmpeg_nvenc
 *.pt
 *.mp4
 *.avi
