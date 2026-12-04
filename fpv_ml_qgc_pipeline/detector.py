@@ -229,44 +229,40 @@ class _AnomalyTracker:
 
 def _build_ground_arena_mask(w: int, h: int) -> np.ndarray:
     """
-    Constructs a pixel-accurate Ground Search Arena mask on (w, h):
-    Covers both raw and defished (k1=-0.16) left & right slanted ribbed foam landing gear tubes
-    + bottom mounting brackets + top-left analog OSD area, while leaving outer terrain edges OPEN.
+    Constructs a tight, pixel-accurate Ground Search Arena mask on (w, h):
+    Masks ONLY the left & right slanted foam landing-gear legs with ~3% tolerance,
+    leaving all surrounding floor, outer edges, and top corners open for detection.
     """
     mask = np.full((h, w), 255, dtype=np.uint8)
 
+    # Thin 1.5% border guard against edge wrap/defish black borders
     mx, my = max(2, int(w * 0.015)), max(2, int(h * 0.02))
     mask[:my, :] = 0
     mask[h - my :, :] = 0
     mask[:, :mx] = 0
     mask[:, w - mx :] = 0
 
-    # Left slanted landing gear tube (covers both defished inward shift & raw position)
+    # Left slanted foam landing gear tube + ~3% tolerance
     left_leg_tube = np.array([
-        [int(w * 0.05), h],
-        [int(w * 0.25), h],
-        [int(w * 0.27), int(h * 0.58)],
-        [int(w * 0.31), int(h * 0.23)],
-        [int(w * 0.17), int(h * 0.23)],
-        [int(w * 0.10), int(h * 0.58)],
+        [int(w * 0.12), h],
+        [int(w * 0.23), h],
+        [int(w * 0.24), int(h * 0.68)],
+        [int(w * 0.25), int(h * 0.38)],
+        [int(w * 0.16), int(h * 0.38)],
+        [int(w * 0.14), int(h * 0.68)],
     ], dtype=np.int32)
     cv2.fillPoly(mask, [left_leg_tube], 0)
-    cv2.rectangle(mask, (0, int(h * 0.85)), (int(w * 0.24), h), 0, -1)
 
-    # Right slanted ribbed foam landing gear tube (measured from live defished feed: x=0.76..0.81 at y=0.42 -> x=0.81..0.87 at y=0.98, plus raw 0.85..0.98)
+    # Right slanted foam landing gear tube + ~3% tolerance
     right_leg_tube = np.array([
-        [int(w * 0.79), h],
-        [int(w * 0.98), h],
-        [int(w * 0.97), int(h * 0.58)],
-        [int(w * 0.89), int(h * 0.22)],
-        [int(w * 0.74), int(h * 0.36)],
-        [int(w * 0.75), int(h * 0.60)],
+        [int(w * 0.71), h],
+        [int(w * 0.85), h],
+        [int(w * 0.79), int(h * 0.68)],
+        [int(w * 0.73), int(h * 0.35)],
+        [int(w * 0.63), int(h * 0.35)],
+        [int(w * 0.68), int(h * 0.68)],
     ], dtype=np.int32)
     cv2.fillPoly(mask, [right_leg_tube], 0)
-    cv2.rectangle(mask, (int(w * 0.79), int(h * 0.85)), (w, h), 0, -1)
-
-    cv2.rectangle(mask, (int(w * 0.13), int(h * 0.02)), (int(w * 0.31), int(h * 0.16)), 0, -1)
-    cv2.fillPoly(mask, [np.array([[0, 0], [int(w * 0.22), 0], [0, int(h * 0.30)]], dtype=np.int32)], 0)
 
     return mask
 
