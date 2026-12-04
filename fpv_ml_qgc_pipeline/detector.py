@@ -30,6 +30,26 @@ import cv2
 import numpy as np
 
 
+COCO_CLASSES: Tuple[str, ...] = (
+    "PERSON", "BICYCLE", "CAR", "MOTO", "PLANE", "BUS", "TRAIN", "TRUCK", "BOAT", "TRAFFIC_LT",
+    "HYDRANT", "STOP_SIGN", "METER", "BENCH", "BIRD", "CAT", "DOG", "HORSE", "SHEEP", "COW",
+    "ELEPHANT", "BEAR", "ZEBRA", "GIRAFFE", "BACKPACK", "UMBRELLA", "HANDBAG", "TIE", "SUITCASE", "FRISBEE",
+    "SKIS", "SNOWBOARD", "BALL", "KITE", "BAT", "GLOVE", "SKATEBOARD", "SURFBOARD", "RACKET", "BOTTLE",
+    "WINE_GLASS", "CUP", "FORK", "KNIFE", "SPOON", "BOWL", "BANANA", "APPLE", "SANDWICH", "ORANGE",
+    "BROCCOLI", "CARROT", "HOT_DOG", "PIZZA", "DONUT", "CAKE", "CHAIR", "COUCH", "PLANT", "BED",
+    "TABLE", "TOILET", "TV", "LAPTOP", "MOUSE", "REMOTE", "KEYBOARD", "PHONE", "MICROWAVE", "OVEN",
+    "TOASTER", "SINK", "FRIDGE", "BOOK", "CLOCK", "VASE", "SCISSORS", "TEDDY", "DRIER", "TOOTHBRUSH",
+)
+
+
+def _tag_color_bgr(source_tag: str) -> Tuple[int, int, int]:
+    if source_tag.startswith("YOLO+ANOM"):
+        return (60, 255, 110)   # Bright Lime-Green: confirmed by BOTH YOLO + Ground Anomaly
+    if source_tag.startswith("YOLO"):
+        return (255, 220, 0)    # Electric Cyan: YOLO11m neural detection
+    return (220, 30, 255)       # Neon Magenta: 4-Ch Ground Anomaly detection
+
+
 @dataclass
 class Detection:
     category: str
@@ -48,6 +68,7 @@ class _Track:
     confidence: float
     hits: int
     misses: int
+    source_tag: str = "ANOM"
 
 
 def _bbox_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -100,10 +121,11 @@ class _AnomalyTracker:
             trk.bbox = np.array([nx1, ny1, nx2, ny2], dtype=np.float32)
 
     def update(
-        self, raw_boxes: List[Tuple[Tuple[int, int, int, int], float]], frame_w: int, frame_h: int
+        self, raw_boxes: List[Any], frame_w: int, frame_h: int
     ) -> List[Detection]:
-        det_arrs = [np.array(b, dtype=np.float32) for b, _ in raw_boxes]
-        det_confs = [c for _, c in raw_boxes]
+        det_arrs = [np.array(item[0], dtype=np.float32) for item in raw_boxes]
+        det_confs = [float(item[1]) for item in raw_boxes]
+        det_tags = [str(item[2]) if len(item) >= 3 else "ANOM" for item in raw_boxes]
         matched_dets = set()
 
         for trk in self.tracks:
@@ -130,6 +152,7 @@ class _AnomalyTracker:
                 db = det_arrs[best_idx]
                 trk.bbox = (1.0 - self.ema_alpha) * trk.bbox + self.ema_alpha * db
                 trk.confidence = 0.65 * trk.confidence + 0.35 * det_confs[best_idx]
+                trk.source_tag = det_tags[best_idx]
                 trk.hits += 1
                 trk.misses = 0
             else:
@@ -144,6 +167,7 @@ class _AnomalyTracker:
                         confidence=det_confs[i],
                         hits=1,
                         misses=0,
+                        source_tag=det_tags[i],
                     )
                 )
                 self.next_id += 1
@@ -167,12 +191,12 @@ class _AnomalyTracker:
                 confirmed.append(
                     Detection(
                         category="anomaly",
-                        label=f"ANOMALY #{trk.track_id}",
+                        label=f"{trk.source_tag} #{trk.track_id}",
                         confidence=float(trk.confidence),
                         bbox=(x1, y1, x2, y2),
                         center=(cx, cy),
                         offset_from_center=(cx - frame_cx, cy - frame_cy),
-                        color_bgr=(220, 30, 255),
+                        color_bgr=_tag_color_bgr(trk.source_tag),
                     )
                 )
         return confirmed
@@ -593,7 +617,7 @@ class FPVDetector:
             except Exception:
                 pass
 
-    def _detect_yolo_boxes(self, frame: np.ndarray) -> List[Tuple[Tuple[int, int, int, int], float]]:
+    def _detect_yolo_boxes(self, frame: np.ndarray) -> List[Tuple[Tuple[int, int, int, int], float, str]]:
         if self.yolo_session is None:
             return []
 
@@ -622,7 +646,9 @@ class FPVDetector:
             return []
 
         boxes_xywh = preds[:, :4]
-        max_scores = np.max(preds[:, 4:], axis=1)
+        class_scores = preds[:, 4:]
+        class_ids = np.argmax(class_scores, axis=1)
+        max_scores = class_scores[np.arange(len(class_scores)), class_ids]
 
         mask = max_scores >= self.yolo_conf_thresh
         if not np.any(mask):
@@ -630,6 +656,7 @@ class FPVDetector:
 
         boxes_xywh = boxes_xywh[mask]
         max_scores = max_scores[mask]
+        class_ids = class_ids[mask]
 
         cx = (boxes_xywh[:, 0] - left) / scale
         cy = (boxes_xywh[:, 1] - top) / scale
@@ -645,7 +672,7 @@ class FPVDetector:
         if len(indices) == 0:
             return []
 
-        proposals: List[Tuple[Tuple[int, int, int, int], float]] = []
+        proposals: List[Tuple[Tuple[int, int, int, int], float, str]] = []
         for idx in np.array(indices).flatten():
             bx, by, b_w, b_h = nms_boxes[idx]
             ix1, iy1 = int(max(0, bx)), int(max(0, by))
@@ -659,7 +686,9 @@ class FPVDetector:
             my = max(0, min(self.det_h - 1, my))
             if self.arena_mask_small[my, mx] == 0:
                 continue
-            proposals.append(((ix1, iy1, ix2, iy2), float(max_scores[idx])))
+            cid = int(class_ids[idx])
+            cls_name = COCO_CLASSES[cid] if 0 <= cid < len(COCO_CLASSES) else f"CLS{cid}"
+            proposals.append(((ix1, iy1, ix2, iy2), float(max_scores[idx]), f"YOLO:{cls_name}"))
         return proposals
 
     def _detect_ground_objects(
@@ -852,22 +881,24 @@ class FPVDetector:
                 y1 = max(0, int(sy * sy_factor) - pad)
                 x2 = min(w - 1, int((sx + sbw) * sx_factor) + pad)
                 y2 = min(h - 1, int((sy + sbh) * sy_factor) + pad)
-                proposals.append(((x1, y1, x2, y2), max(conf, min(0.99, peak_z / 6.5))))
+                proposals.append(((x1, y1, x2, y2), max(conf, min(0.99, peak_z / 6.5)), "ANOM"))
 
         return proposals
 
     @staticmethod
     def _project_boxes_homography(
-        boxes: List[Tuple[Tuple[int, int, int, int], float]],
+        boxes: List[Any],
         H: np.ndarray,
         frame_w: int,
         frame_h: int,
-    ) -> List[Tuple[Tuple[int, int, int, int], float]]:
+    ) -> List[Any]:
         """Projects bounding boxes through a 3x3 Ground Homography matrix H into current frame coordinates."""
         if not boxes or np.allclose(H, np.eye(3, dtype=np.float32), atol=1e-3):
             return boxes
-        projected: List[Tuple[Tuple[int, int, int, int], float]] = []
-        for (x1, y1, x2, y2), sc in boxes:
+        projected: List[Any] = []
+        for item in boxes:
+            (x1, y1, x2, y2), sc = item[0], item[1]
+            tag = item[2] if len(item) >= 3 else "ANOM"
             corners = np.array(
                 [[[float(x1), float(y1)]], [[float(x2), float(y1)]], [[float(x2), float(y2)]], [[float(x1), float(y2)]]],
                 dtype=np.float32,
@@ -878,21 +909,44 @@ class FPVDetector:
             ny1 = int(np.clip(np.min(wy), 0, frame_h - 2))
             nx2 = int(np.clip(np.max(wx), nx1 + 2, frame_w - 1))
             ny2 = int(np.clip(np.max(wy), ny1 + 2, frame_h - 1))
-            projected.append(((nx1, ny1, nx2, ny2), sc))
+            projected.append(((nx1, ny1, nx2, ny2), sc, tag))
         return projected
 
-    def _merge_proposals_nms(
-        self, proposals: List[Tuple[Tuple[int, int, int, int], float]]
-    ) -> List[Tuple[Tuple[int, int, int, int], float]]:
+    def _merge_proposals_nms(self, proposals: List[Any]) -> List[Any]:
         if len(proposals) <= 1:
             return proposals
 
-        boxes = [[x1, y1, x2 - x1, y2 - y1] for (x1, y1, x2, y2), _ in proposals]
-        scores = [c for _, c in proposals]
+        boxes = [[item[0][0], item[0][1], item[0][2] - item[0][0], item[0][3] - item[0][1]] for item in proposals]
+        scores = [float(item[1]) for item in proposals]
         idxs = cv2.dnn.NMSBoxes(boxes, scores, 0.25, 0.35)
         if len(idxs) == 0:
             return []
-        return [proposals[i] for i in np.array(idxs).flatten()]
+
+        kept_indices = [int(i) for i in np.array(idxs).flatten()]
+        merged: List[Any] = []
+        for ki in kept_indices:
+            kbox, kscore = proposals[ki][0], float(proposals[ki][1])
+            ktag = proposals[ki][2] if len(proposals[ki]) >= 3 else "ANOM"
+            karr = np.array(kbox, dtype=np.float32)
+            # Check if an overlapping box from the OTHER detector agreed on this target
+            has_yolo = ktag.startswith("YOLO")
+            has_anom = ktag == "ANOM" or ktag.startswith("YOLO+ANOM")
+            yolo_cls = ktag.split(":", 1)[1] if ":" in ktag else ""
+            for oi, other in enumerate(proposals):
+                if oi == ki:
+                    continue
+                otag = other[2] if len(other) >= 3 else "ANOM"
+                if _bbox_iou(karr, np.array(other[0], dtype=np.float32)) >= 0.28:
+                    if otag.startswith("YOLO"):
+                        has_yolo = True
+                        if not yolo_cls and ":" in otag:
+                            yolo_cls = otag.split(":", 1)[1]
+                    elif otag == "ANOM":
+                        has_anom = True
+            if has_yolo and has_anom:
+                ktag = f"YOLO+ANOM:{yolo_cls}" if yolo_cls else "YOLO+ANOM"
+            merged.append((kbox, kscore, ktag))
+        return merged
 
     @staticmethod
     def _scale_homography(H_320: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
@@ -941,9 +995,12 @@ class FPVDetector:
                 try:
                     y_boxes = self._yolo_out_q.get(timeout=4.0)
                     sx, sy = w / 1280.0, h / 720.0
-                    raw_proposals.extend(
-                        [((int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)), sc) for (bx1, by1, bx2, by2), sc in y_boxes]
-                    )
+                    for item in y_boxes:
+                        (bx1, by1, bx2, by2), sc = item[0], item[1]
+                        tag = item[2] if len(item) >= 3 else "YOLO"
+                        raw_proposals.append(
+                            ((int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)), sc, tag)
+                        )
                 except Exception:
                     pass
             merged = self._merge_proposals_nms(raw_proposals)
@@ -965,8 +1022,12 @@ class FPVDetector:
                         g_boxes = self._ground_out_q.get_nowait()
                         sx, sy = w / float(self.det_w), h / float(self.det_h)
                         scaled_g = [
-                            ((int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)), sc)
-                            for (bx1, by1, bx2, by2), sc in g_boxes
+                            (
+                                (int(item[0][0] * sx), int(item[0][1] * sy), int(item[0][2] * sx), int(item[0][3] * sy)),
+                                item[1],
+                                item[2] if len(item) >= 3 else "ANOM",
+                            )
+                            for item in g_boxes
                         ]
                         self._active_ground_boxes = self._project_boxes_homography(
                             scaled_g, self._H_since_ground_snap, w, h
@@ -978,7 +1039,9 @@ class FPVDetector:
                 if not self._ground_busy:
                     want_ground_snap = True
             else:
-                self._active_ground_boxes = []
+                if self._active_ground_boxes:
+                    self._active_ground_boxes = []
+                    fresh_update = True
 
             # 2. Poll isolated YOLO11m@1280 FP16 Tensor-Core Subprocess
             if self.enable_yolo and self._yolo_proc is not None:
@@ -987,8 +1050,12 @@ class FPVDetector:
                         y_boxes = self._yolo_out_q.get_nowait()
                         sx, sy = w / 1280.0, h / 720.0
                         scaled_y = [
-                            ((int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)), sc)
-                            for (bx1, by1, bx2, by2), sc in y_boxes
+                            (
+                                (int(item[0][0] * sx), int(item[0][1] * sy), int(item[0][2] * sx), int(item[0][3] * sy)),
+                                item[1],
+                                item[2] if len(item) >= 3 else "YOLO",
+                            )
+                            for item in y_boxes
                         ]
                         self._active_yolo_boxes = self._project_boxes_homography(
                             scaled_y, self._H_since_yolo_snap, w, h
@@ -1000,7 +1067,9 @@ class FPVDetector:
                 if not self._yolo_busy:
                     want_yolo_snap = True
             else:
-                self._active_yolo_boxes = []
+                if self._active_yolo_boxes:
+                    self._active_yolo_boxes = []
+                    fresh_update = True
 
             # 3. Copy clean 1280x720 frame into POSIX /dev/shm (0.2 ms) if either subprocess is ready
             if want_ground_snap or want_yolo_snap:
@@ -1068,7 +1137,7 @@ class FPVDetector:
         for det in detections:
             x1, y1, x2, y2 = det.bbox
             tcx, tcy = det.center
-            box_color = (220, 30, 255)
+            box_color = det.color_bgr
 
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 0), 5)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), box_color, 2)
@@ -1120,15 +1189,19 @@ class FPVDetector:
         enh_ms = float(perf_stats.get("enhance_ms", 0.0))
         e2e_ms = float(perf_stats.get("e2e_delay_ms", enh_ms + detect_ms))
         mode_str = str(perf_stats.get("enhancer_mode", "CNN+RNN")).upper()
+        yolo_tag = "ON" if self.enable_yolo else "OFF"
+        anom_tag = "ON" if self.enable_color_anomaly else "OFF"
+        defish_tag = "ON" if perf_stats.get("defish", True) else "OFF"
 
         hud_left = (
             f"FPV-ML [{mode_str}] {w}x{h} | {fps:4.1f} FPS | "
-            f"DELAY: {e2e_ms:4.1f}ms (<120ms OK) [SR:{enh_ms:4.1f}ms DET:{detect_ms:4.1f}ms]"
+            f"DELAY:{e2e_ms:4.1f}ms [SR:{enh_ms:4.1f} DET:{detect_ms:4.1f}] | "
+            f"YOLO:{yolo_tag} ANOM:{anom_tag} DEFISH:{defish_tag}"
         )
-        hud_right = f"ANOMALIES LOCKED: {len(detections)}"
+        hud_right = f"TARGETS: {len(detections)}"
 
         cv2.putText(
-            canvas, hud_left, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 180), 1, cv2.LINE_AA
+            canvas, hud_left, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 180), 1, cv2.LINE_AA
         )
         (rw, _), _ = cv2.getTextSize(hud_right, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
         cv2.putText(

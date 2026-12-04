@@ -128,6 +128,76 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _apply_orientation(frame: np.ndarray, rot_k: int, flip_h: bool, flip_v: bool) -> np.ndarray:
+    """Applies rotate (0/90/180/270) and horizontal/vertical flips before enhancement & YOLO."""
+    out = frame
+    if rot_k == 1:
+        out = cv2.rotate(out, cv2.ROTATE_90_CLOCKWISE)
+    elif rot_k == 2:
+        out = cv2.rotate(out, cv2.ROTATE_180)
+    elif rot_k == 3:
+        out = cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if flip_h and flip_v:
+        out = cv2.flip(out, -1)
+    elif flip_h:
+        out = cv2.flip(out, 1)
+    elif flip_v:
+        out = cv2.flip(out, 0)
+    # Keep aspect ratio undistorted inside original (W, H) when rotated 90/270 deg
+    if out.shape[:2] != frame.shape[:2]:
+        th, tw = frame.shape[:2]
+        oh, ow = out.shape[:2]
+        scale = min(tw / float(ow), th / float(oh))
+        nw, nh = max(2, int(round(ow * scale))), max(2, int(round(oh * scale)))
+        resized = cv2.resize(out, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        canvas = np.zeros((th, tw, 3), dtype=np.uint8)
+        y0, x0 = (th - nh) // 2, (tw - nw) // 2
+        canvas[y0 : y0 + nh, x0 : x0 + nw] = resized
+        return canvas
+    return out
+
+
+def _draw_top_toolbar(
+    canvas: np.ndarray,
+    rot_k: int,
+    flip_h: bool,
+    flip_v: bool,
+    defish: bool,
+    yolo_on: bool,
+    anom_on: bool,
+    split_on: bool,
+    mode: str,
+) -> List[tuple]:
+    """Draws sleek clickable tool buttons across the top strip (y=36..62) and returns hitboxes."""
+    buttons = [
+        ("rot", f"ROT {rot_k * 90}d [r]", rot_k != 0),
+        ("fliph", f"FLIP-H [h]", flip_h),
+        ("flipv", f"FLIP-V [u]", flip_v),
+        ("defish", f"DEFISH:{'ON' if defish else 'OFF'} [f]", defish),
+        ("yolo", f"YOLO:{'ON' if yolo_on else 'OFF'} [y]", yolo_on),
+        ("anom", f"ANOM:{'ON' if anom_on else 'OFF'} [c]", anom_on),
+        ("split", f"SPLIT [v]", split_on),
+        ("mode", f"MODE:{mode.upper()} [e]", True),
+        ("reset", "RESET [0]", False),
+    ]
+    hitboxes = []
+    x = 12
+    y1, y2 = 38, 63
+    for action, label, active in buttons:
+        (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+        bw = tw + 16
+        x2 = x + bw
+        bg = (32, 62, 46) if active else (24, 26, 32)
+        border = (0, 235, 165) if active else (95, 100, 115)
+        txt_col = (240, 255, 245) if active else (185, 190, 200)
+        cv2.rectangle(canvas, (x, y1), (x2, y2), bg, -1)
+        cv2.rectangle(canvas, (x, y1), (x2, y2), border, 1)
+        cv2.putText(canvas, label, (x + 8, y2 - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.42, txt_col, 1, cv2.LINE_AA)
+        hitboxes.append((action, x, y1, x2, y2))
+        x = x2 + 8
+    return hitboxes
+
+
 def main() -> int:
     args = parse_args()
     show_preview = not args.no_preview
@@ -200,13 +270,56 @@ def main() -> int:
     frame_times = deque(maxlen=30)
     e2e_delay_ema = 14.0
     split_view = args.split_view
+    rot_k = 0
+    flip_h = False
+    flip_v = False
+    toolbar_hits: List[tuple] = []
     frame_interval = 1.0 / max(1, args.fps)
     sample_saved = False
 
+    def _trigger_action(act: str) -> None:
+        nonlocal rot_k, flip_h, flip_v, split_view
+        if act == "rot":
+            rot_k = (rot_k + 1) % 4
+            enhancer.reset_state()
+        elif act == "fliph":
+            flip_h = not flip_h
+            enhancer.reset_state()
+        elif act == "flipv":
+            flip_v = not flip_v
+            enhancer.reset_state()
+        elif act == "defish":
+            enhancer.enable_defish = not enhancer.enable_defish
+            enhancer.reset_state()
+        elif act == "yolo":
+            detector.enable_yolo = not detector.enable_yolo
+        elif act == "anom":
+            detector.enable_color_anomaly = not detector.enable_color_anomaly
+        elif act == "split":
+            split_view = not split_view
+        elif act == "mode":
+            modes = ["cnn_rnn", "fast_hybrid", "passthrough"]
+            enhancer.mode = modes[(modes.index(enhancer.mode) + 1) % len(modes)]
+        elif act == "reset":
+            rot_k = 0
+            flip_h = False
+            flip_v = False
+            enhancer.reset_state()
+
     if show_preview:
-        win_name = f"FPV ML Pipeline ({out_w}x{out_h}) [e=Mode f=Defish y=YOLO c=Detect v=Split q=Quit]"
-        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+        win_name = f"FPV ML Pipeline ({out_w}x{out_h}) [q=Quit]"
+        # WINDOW_GUI_NORMAL removes the built-in Qt pan/arrow/zoom toolbar!
+        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
         cv2.resizeWindow(win_name, min(out_w, 1600), min(out_h, 900))
+
+        def _on_mouse(event, mx, my, flags, param):
+            if event == cv2.EVENT_LBUTTONDOWN:
+                for act, bx1, by1, bx2, by2 in toolbar_hits:
+                    if bx1 <= mx <= bx2 and by1 <= my <= by2:
+                        _trigger_action(act)
+                        break
+
+        cv2.setMouseCallback(win_name, _on_mouse)
 
     try:
         while running:
@@ -215,6 +328,9 @@ def main() -> int:
             if not ok or raw_frame is None:
                 time.sleep(0.002)
                 continue
+
+            if rot_k != 0 or flip_h or flip_v:
+                raw_frame = _apply_orientation(raw_frame, rot_k, flip_h, flip_v)
 
             t_proc_start = time.perf_counter()
 
@@ -228,6 +344,7 @@ def main() -> int:
                 "e2e_delay_ms": e2e_delay_ema,
                 "enhancer_mode": enhancer.mode,
                 "homography_320": enh_metrics.get("homography_320"),
+                "defish": enhancer.enable_defish,
             }
             # Copy raw_frame only when split_view is enabled since detect_and_annotate draws onto enhanced_frame
             raw_for_split = raw_frame.copy() if split_view else None
@@ -255,22 +372,39 @@ def main() -> int:
                 sample_saved = True
 
             if show_preview:
+                toolbar_hits = _draw_top_toolbar(
+                    output_frame,
+                    rot_k,
+                    flip_h,
+                    flip_v,
+                    enhancer.enable_defish,
+                    detector.enable_yolo,
+                    detector.enable_color_anomaly,
+                    split_view,
+                    enhancer.mode,
+                )
                 cv2.imshow(win_name, output_frame)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q") or key == 27:
                     break
+                elif key == ord("r"):
+                    _trigger_action("rot")
+                elif key == ord("h"):
+                    _trigger_action("fliph")
+                elif key == ord("u"):
+                    _trigger_action("flipv")
+                elif key == ord("0"):
+                    _trigger_action("reset")
                 elif key == ord("e"):
-                    modes = ["cnn_rnn", "fast_hybrid", "passthrough"]
-                    enhancer.mode = modes[(modes.index(enhancer.mode) + 1) % len(modes)]
+                    _trigger_action("mode")
                 elif key == ord("f"):
-                    enhancer.enable_defish = not enhancer.enable_defish
-                    enhancer.reset_state()
+                    _trigger_action("defish")
                 elif key == ord("y"):
-                    detector.enable_yolo = not detector.enable_yolo
+                    _trigger_action("yolo")
                 elif key == ord("c"):
-                    detector.enable_color_anomaly = not detector.enable_color_anomaly
+                    _trigger_action("anom")
                 elif key == ord("v"):
-                    split_view = not split_view
+                    _trigger_action("split")
                 elif key == ord("1"):
                     video_source.dual_mode = "cam1"
                 elif key == ord("2"):
