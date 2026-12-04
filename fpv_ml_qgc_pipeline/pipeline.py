@@ -165,20 +165,24 @@ def _draw_top_toolbar(
     defish: bool,
     yolo_on: bool,
     anom_on: bool,
+    mask_on: bool,
     split_on: bool,
     mode: str,
+    reset_flash: int = 0,
 ) -> List[tuple]:
     """Draws sleek clickable tool buttons across the top strip (y=36..62) and returns hitboxes."""
+    reset_lbl = "RESET OK!" if reset_flash > 0 else "RESET [0]"
     buttons = [
         ("rot", f"ROT {rot_k * 90}d [r]", rot_k != 0),
-        ("fliph", f"FLIP-H [h]", flip_h),
-        ("flipv", f"FLIP-V [u]", flip_v),
+        ("fliph", "FLIP-H [h]", flip_h),
+        ("flipv", "FLIP-V [u]", flip_v),
         ("defish", f"DEFISH:{'ON' if defish else 'OFF'} [f]", defish),
         ("yolo", f"YOLO:{'ON' if yolo_on else 'OFF'} [y]", yolo_on),
         ("anom", f"ANOM:{'ON' if anom_on else 'OFF'} [c]", anom_on),
-        ("split", f"SPLIT [v]", split_on),
+        ("mask", f"MASK:{'ON' if mask_on else 'OFF'} [m]", mask_on),
+        ("split", "SPLIT [v]", split_on),
         ("mode", f"MODE:{mode.upper()} [e]", True),
-        ("reset", "RESET [0]", False),
+        ("reset", reset_lbl, reset_flash > 0),
     ]
     hitboxes = []
     x = 12
@@ -273,28 +277,37 @@ def main() -> int:
     rot_k = 0
     flip_h = False
     flip_v = False
+    reset_flash = 0
     toolbar_hits: List[tuple] = []
     frame_interval = 1.0 / max(1, args.fps)
     sample_saved = False
 
     def _trigger_action(act: str) -> None:
-        nonlocal rot_k, flip_h, flip_v, split_view
+        nonlocal rot_k, flip_h, flip_v, split_view, reset_flash
         if act == "rot":
             rot_k = (rot_k + 1) % 4
             enhancer.reset_state()
+            detector.reset_all()
         elif act == "fliph":
             flip_h = not flip_h
             enhancer.reset_state()
+            detector.reset_all()
         elif act == "flipv":
             flip_v = not flip_v
             enhancer.reset_state()
+            detector.reset_all()
         elif act == "defish":
             enhancer.enable_defish = not enhancer.enable_defish
             enhancer.reset_state()
+            detector.reset_all()
         elif act == "yolo":
             detector.enable_yolo = not detector.enable_yolo
+            detector.tracker.purge_disabled_sources(detector.enable_yolo, detector.enable_color_anomaly)
         elif act == "anom":
             detector.enable_color_anomaly = not detector.enable_color_anomaly
+            detector.tracker.purge_disabled_sources(detector.enable_yolo, detector.enable_color_anomaly)
+        elif act == "mask":
+            detector.show_mask_overlay = not detector.show_mask_overlay
         elif act == "split":
             split_view = not split_view
         elif act == "mode":
@@ -304,7 +317,15 @@ def main() -> int:
             rot_k = 0
             flip_h = False
             flip_v = False
+            split_view = args.split_view
+            enhancer.mode = args.enhancer_mode
+            enhancer.enable_defish = True
             enhancer.reset_state()
+            detector.enable_yolo = not args.no_yolo
+            detector.enable_color_anomaly = not args.no_anomaly
+            detector.show_mask_overlay = False
+            detector.reset_all()
+            reset_flash = 25
 
     if show_preview:
         win_name = f"FPV ML Pipeline ({out_w}x{out_h}) [q=Quit]"
@@ -315,7 +336,7 @@ def main() -> int:
         def _on_mouse(event, mx, my, flags, param):
             if event == cv2.EVENT_LBUTTONDOWN:
                 for act, bx1, by1, bx2, by2 in toolbar_hits:
-                    if bx1 <= mx <= bx2 and by1 <= my <= by2:
+                    if (bx1 - 4) <= mx <= (bx2 + 4) and (by1 - 4) <= my <= (by2 + 4):
                         _trigger_action(act)
                         break
 
@@ -372,6 +393,8 @@ def main() -> int:
                 sample_saved = True
 
             if show_preview:
+                if reset_flash > 0:
+                    reset_flash -= 1
                 toolbar_hits = _draw_top_toolbar(
                     output_frame,
                     rot_k,
@@ -380,8 +403,10 @@ def main() -> int:
                     enhancer.enable_defish,
                     detector.enable_yolo,
                     detector.enable_color_anomaly,
+                    detector.show_mask_overlay,
                     split_view,
                     enhancer.mode,
+                    reset_flash=reset_flash,
                 )
                 cv2.imshow(win_name, output_frame)
                 key = cv2.waitKey(1) & 0xFF
@@ -393,8 +418,10 @@ def main() -> int:
                     _trigger_action("fliph")
                 elif key == ord("u"):
                     _trigger_action("flipv")
-                elif key == ord("0"):
+                elif key == ord("0") or key == 8:
                     _trigger_action("reset")
+                elif key == ord("m"):
+                    _trigger_action("mask")
                 elif key == ord("e"):
                     _trigger_action("mode")
                 elif key == ord("f"):

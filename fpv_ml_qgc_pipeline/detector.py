@@ -177,6 +177,31 @@ class _AnomalyTracker:
         self.tracks = [t for t in self.tracks if t.misses <= self.max_age]
         return self.get_retained(frame_w, frame_h)
 
+    def purge_disabled_sources(self, yolo_enabled: bool, anom_enabled: bool) -> None:
+        """Immediately removes tracks belonging to any disabled detection engine so boxes never freeze on screen."""
+        if not yolo_enabled and not anom_enabled:
+            self.tracks.clear()
+            return
+        kept: List[_Track] = []
+        for trk in self.tracks:
+            tag = trk.source_tag
+            if not yolo_enabled:
+                if tag.startswith("YOLO+ANOM"):
+                    trk.source_tag = "ANOM"
+                    kept.append(trk)
+                elif not tag.startswith("YOLO"):
+                    kept.append(trk)
+            elif not anom_enabled:
+                if tag.startswith("YOLO+ANOM"):
+                    cls_part = tag.split(":", 1)[1] if ":" in tag else ""
+                    trk.source_tag = f"YOLO:{cls_part}" if cls_part else "YOLO"
+                    kept.append(trk)
+                elif tag != "ANOM":
+                    kept.append(trk)
+            else:
+                kept.append(trk)
+        self.tracks = kept
+
     def get_retained(self, frame_w: int, frame_h: int) -> List[Detection]:
         frame_cx, frame_cy = frame_w // 2, frame_h // 2
         confirmed: List[Detection] = []
@@ -204,9 +229,9 @@ class _AnomalyTracker:
 
 def _build_ground_arena_mask(w: int, h: int) -> np.ndarray:
     """
-    Constructs a tight, pixel-accurate Ground Search Arena mask on (w, h):
-    Masks ONLY the curved left & right foam landing gear tubes + bottom carbon brackets
-    and the small 'PAL HD 720P' OSD box, leaving outer fisheye edges OPEN.
+    Constructs a pixel-accurate Ground Search Arena mask on (w, h):
+    Covers both raw and defished (k1=-0.16) left & right slanted ribbed foam landing gear tubes
+    + bottom mounting brackets + top-left analog OSD area, while leaving outer terrain edges OPEN.
     """
     mask = np.full((h, w), 255, dtype=np.uint8)
 
@@ -216,27 +241,29 @@ def _build_ground_arena_mask(w: int, h: int) -> np.ndarray:
     mask[:, :mx] = 0
     mask[:, w - mx :] = 0
 
+    # Left slanted landing gear tube (covers both defished inward shift & raw position)
     left_leg_tube = np.array([
-        [int(w * 0.08), h],
-        [int(w * 0.21), h],
-        [int(w * 0.24), int(h * 0.58)],
-        [int(w * 0.30), int(h * 0.23)],
-        [int(w * 0.19), int(h * 0.23)],
-        [int(w * 0.12), int(h * 0.58)],
+        [int(w * 0.05), h],
+        [int(w * 0.25), h],
+        [int(w * 0.27), int(h * 0.58)],
+        [int(w * 0.31), int(h * 0.23)],
+        [int(w * 0.17), int(h * 0.23)],
+        [int(w * 0.10), int(h * 0.58)],
     ], dtype=np.int32)
     cv2.fillPoly(mask, [left_leg_tube], 0)
-    cv2.rectangle(mask, (0, int(h * 0.85)), (int(w * 0.21), h), 0, -1)
+    cv2.rectangle(mask, (0, int(h * 0.85)), (int(w * 0.24), h), 0, -1)
 
+    # Right slanted ribbed foam landing gear tube (measured from live defished feed: x=0.76..0.81 at y=0.42 -> x=0.81..0.87 at y=0.98, plus raw 0.85..0.98)
     right_leg_tube = np.array([
-        [int(w * 0.85), h],
+        [int(w * 0.79), h],
         [int(w * 0.98), h],
         [int(w * 0.97), int(h * 0.58)],
         [int(w * 0.89), int(h * 0.22)],
-        [int(w * 0.78), int(h * 0.22)],
-        [int(w * 0.84), int(h * 0.58)],
+        [int(w * 0.74), int(h * 0.36)],
+        [int(w * 0.75), int(h * 0.60)],
     ], dtype=np.int32)
     cv2.fillPoly(mask, [right_leg_tube], 0)
-    cv2.rectangle(mask, (int(w * 0.86), int(h * 0.85)), (w, h), 0, -1)
+    cv2.rectangle(mask, (int(w * 0.79), int(h * 0.85)), (w, h), 0, -1)
 
     cv2.rectangle(mask, (int(w * 0.13), int(h * 0.02)), (int(w * 0.31), int(h * 0.16)), 0, -1)
     cv2.fillPoly(mask, [np.array([[0, 0], [int(w * 0.22), 0], [0, int(h * 0.30)]], dtype=np.int32)], 0)
@@ -271,6 +298,12 @@ def _mp_ground_worker_entry(
             item = in_q.get()
             if item is None:
                 break
+            if isinstance(item, str) and item == "RESET":
+                worker_det.accum_pos = None
+                worker_det.accum_neg = None
+                worker_det.accum_col = None
+                worker_det.accum_grad = None
+                continue
             H_1280 = item
             try:
                 boxes = worker_det._detect_ground_objects(frame_view, H_1280, single_frame_mode=False)
@@ -357,6 +390,10 @@ class FPVDetector:
         self.arena_mask_small = _build_ground_arena_mask(self.det_w, self.det_h)
         self.arena_bool = self.arena_mask_small > 0
         self.arena_sub = self.arena_bool[::8, ::8]
+        # Integral image of masked hardware pixels (arena_mask == 0) for O(1) landing-gear overlap rejection
+        self.masked_gear_integral = cv2.integral((self.arena_mask_small == 0).astype(np.uint8))
+        self.show_mask_overlay = False
+        self._prev_anom_enabled = enable_color_anomaly
 
         # Homography-Stabilized 4-Channel Temporal Anomaly Evidence Accumulation Maps on 1280x720
         self.accum_pos: Optional[np.ndarray] = None
@@ -688,12 +725,59 @@ class FPVDetector:
                 continue
             cid = int(class_ids[idx])
             cls_name = COCO_CLASSES[cid] if 0 <= cid < len(COCO_CLASSES) else f"CLS{cid}"
+            sx1 = int(ix1 / float(w) * self.det_w)
+            sy1 = int(iy1 / float(h) * self.det_h)
+            sx2 = int(ix2 / float(w) * self.det_w)
+            sy2 = int(iy2 / float(h) * self.det_h)
+            if self._box_overlaps_masked_gear(sx1, sy1, sx2, sy2, max_frac=0.18):
+                continue
             proposals.append(((ix1, iy1, ix2, iy2), float(max_scores[idx]), f"YOLO:{cls_name}"))
         return proposals
 
+    def _box_overlaps_masked_gear(
+        self, sx1: int, sy1: int, sx2: int, sy2: int, max_frac: float = 0.18
+    ) -> bool:
+        """O(1) integral-image check: returns True if >= `max_frac` of the box lies inside masked landing gear/OSD."""
+        x1 = max(0, min(self.det_w - 1, sx1))
+        y1 = max(0, min(self.det_h - 1, sy1))
+        x2 = max(x1 + 1, min(self.det_w, sx2))
+        y2 = max(y1 + 1, min(self.det_h, sy2))
+        area = float((x2 - x1) * (y2 - y1))
+        ii = self.masked_gear_integral
+        masked_px = float(ii[y2, x2] - ii[y1, x2] - ii[y2, x1] + ii[y1, x1])
+        return (masked_px / area) >= max_frac
+
+    def reset_all(self) -> None:
+        """Clears all active bounding boxes, resets track IDs, and flushes subprocess temporal accumulation maps."""
+        self.tracker.tracks.clear()
+        self.tracker.next_id = 1
+        self._active_ground_boxes = []
+        self._active_yolo_boxes = []
+        self._H_accum_1280 = np.eye(3, dtype=np.float32)
+        self._H_since_ground_snap = np.eye(3, dtype=np.float32)
+        self._H_since_yolo_snap = np.eye(3, dtype=np.float32)
+        self.accum_pos = None
+        self.accum_neg = None
+        self.accum_col = None
+        self.accum_grad = None
+        for q in (self._ground_out_q, self._yolo_out_q):
+            if q is not None:
+                while True:
+                    try:
+                        q.get_nowait()
+                    except Exception:
+                        break
+        self._ground_busy = False
+        self._yolo_busy = False
+        if self._ground_in_q is not None:
+            try:
+                self._ground_in_q.put_nowait("RESET")
+            except Exception:
+                pass
+
     def _detect_ground_objects(
         self, frame: np.ndarray, H_1280: np.ndarray, single_frame_mode: bool = False
-    ) -> List[Tuple[Tuple[int, int, int, int], float]]:
+    ) -> List[Tuple[Tuple[int, int, int, int], float, str]]:
         """
         GIL-Free C++ OpenCV Full 1280x720 4-Channel Signed Ground-Plane Anomaly Detector:
         - Uses cv2 C++ kernels (releasing Python GIL) + strided floor median/MAD
@@ -823,7 +907,7 @@ class FPVDetector:
             cv2.max(eff_pos, eff_neg),
             cv2.max(cv2.multiply(eff_col, 0.90), cv2.multiply(eff_grad, 0.85)),
         )
-        proposals: List[Tuple[Tuple[int, int, int, int], float]] = []
+        proposals: List[Tuple[Tuple[int, int, int, int], float, str]] = []
 
         min_area = 140.0
         max_area = (det_w * det_h) * 0.15
@@ -836,6 +920,8 @@ class FPVDetector:
                     continue
 
                 sx, sy, sbw, sbh = cv2.boundingRect(cnt)
+                if self._box_overlaps_masked_gear(sx, sy, sx + sbw, sy + sbh, max_frac=0.18):
+                    continue
                 aspect = sbw / float(max(sbh, 1))
                 if aspect > 4.4 or aspect < 0.22:
                     continue
@@ -1015,8 +1101,12 @@ class FPVDetector:
             want_ground_snap = False
             want_yolo_snap = False
 
+            # Immediately purge any tracks belonging to disabled engines so boxes NEVER freeze on screen!
+            self.tracker.purge_disabled_sources(self.enable_yolo, self.enable_color_anomaly)
+
             # 1. Poll isolated 1280x720 4-Ch Ground-Grid Subprocess
             if self.enable_color_anomaly and self._ground_proc is not None:
+                self._prev_anom_enabled = True
                 if self._ground_busy:
                     try:
                         g_boxes = self._ground_out_q.get_nowait()
@@ -1039,9 +1129,22 @@ class FPVDetector:
                 if not self._ground_busy:
                     want_ground_snap = True
             else:
-                if self._active_ground_boxes:
-                    self._active_ground_boxes = []
-                    fresh_update = True
+                self._active_ground_boxes = []
+                # Drain any in-flight ground result and reset subprocess accumulation maps when turned OFF
+                if self._ground_out_q is not None:
+                    while True:
+                        try:
+                            self._ground_out_q.get_nowait()
+                            self._ground_busy = False
+                        except queue.Empty:
+                            break
+                if self._prev_anom_enabled:
+                    self._prev_anom_enabled = False
+                    if self._ground_in_q is not None:
+                        try:
+                            self._ground_in_q.put_nowait("RESET")
+                        except Exception:
+                            pass
 
             # 2. Poll isolated YOLO11m@1280 FP16 Tensor-Core Subprocess
             if self.enable_yolo and self._yolo_proc is not None:
@@ -1067,9 +1170,15 @@ class FPVDetector:
                 if not self._yolo_busy:
                     want_yolo_snap = True
             else:
-                if self._active_yolo_boxes:
-                    self._active_yolo_boxes = []
-                    fresh_update = True
+                self._active_yolo_boxes = []
+                # Drain any in-flight YOLO result when YOLO is turned OFF
+                if self._yolo_out_q is not None:
+                    while True:
+                        try:
+                            self._yolo_out_q.get_nowait()
+                            self._yolo_busy = False
+                        except queue.Empty:
+                            break
 
             # 3. Copy clean 1280x720 frame into POSIX /dev/shm (0.2 ms) if either subprocess is ready
             if want_ground_snap or want_yolo_snap:
@@ -1096,7 +1205,9 @@ class FPVDetector:
                     except queue.Full:
                         pass
 
-            if fresh_update:
+            if not self.enable_yolo and not self.enable_color_anomaly:
+                detections = []
+            elif fresh_update:
                 combined = self._active_ground_boxes + self._active_yolo_boxes
                 merged = self._merge_proposals_nms(combined)
                 detections = self.tracker.update(merged, w, h)
@@ -1127,6 +1238,15 @@ class FPVDetector:
 
         detect_ms = (time.perf_counter() - t0) * 1000.0
         annotated = frame
+
+        # Optional live Landing-Gear Exclusion Mask preview ([MASK m])
+        if self.show_mask_overlay:
+            mask_full = cv2.resize(self.arena_mask_small, (w, h), interpolation=cv2.INTER_NEAREST)
+            excl = mask_full == 0
+            annotated[excl] = (annotated[excl].astype(np.uint16) * 6 // 10 + np.array([20, 20, 95], dtype=np.uint16)).clip(0, 255).astype(np.uint8)
+            contours_m, _ = cv2.findContours((~excl).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(annotated, contours_m, -1, (60, 80, 255), 2)
+
         cx, cy = w // 2, h // 2
 
         cv2.line(annotated, (cx - 18, cy), (cx - 5, cy), (180, 255, 180), 1, cv2.LINE_AA)
